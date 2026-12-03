@@ -19,7 +19,7 @@ class QuotaExceededException(RuntimeError):
 
 
 class HighDemandException(RuntimeError):
-    """Raised when the Gemini model is experiencing temporary 503 high demand / service unavailability."""
+    """Raised when the Gemini model is experiencing temporary 503/504 high demand, deadline exceeded, or service unavailability."""
     pass
 
 
@@ -69,7 +69,7 @@ class PRSummarizer:
         self.config = config
         self.client = genai.Client(
             api_key=config.gemini_api_key,
-            http_options=types.HttpOptions(timeout=60_000)
+            http_options=types.HttpOptions(timeout=120_000)
         )
 
     def generate_summary(
@@ -134,7 +134,7 @@ class PRSummarizer:
                 config_kwargs = {
                     "system_instruction": SUMMARY_SYSTEM_PROMPT,
                     "temperature": 0.2,
-                    "http_options": types.HttpOptions(timeout=60_000),
+                    "http_options": types.HttpOptions(timeout=120_000),
                 }
                 if current_thinking_budget > 0:
                     config_kwargs["thinking_config"] = types.ThinkingConfig(
@@ -163,10 +163,28 @@ class PRSummarizer:
                     current_thinking_budget = 0
                     continue
 
+                is_deadline_exceeded = (
+                    "504" in err_str
+                    or "deadline_exceeded" in err_str
+                    or "deadline expired" in err_str
+                    or "gateway timeout" in err_str
+                )
                 is_network_disconnect = any(keyword in err_str for keyword in (
                     "disconnected", "connection reset", "connection refused", "remote protocol error",
                     "timed out", "timeout", "readtimeout", "connecttimeout", "broken pipe", "peer closed"
                 ))
+
+                if is_deadline_exceeded:
+                    if current_thinking_budget > 0:
+                        logger.warning(
+                            f"Model '{model_name}' hit deadline exceeded (504): {e}. "
+                            f"Disabling thinking budget to reduce generation latency and retrying..."
+                        )
+                        current_thinking_budget = 0
+                        time.sleep(2.0)
+                        continue
+                    logger.warning(f"Model '{model_name}' hit deadline exceeded (504): {e}")
+                    raise HighDemandException(f"Model '{model_name}' hit deadline exceeded (504): {e}") from e
 
                 if is_network_disconnect:
                     if current_thinking_budget > 0:
@@ -187,7 +205,7 @@ class PRSummarizer:
                         continue
                     else:
                         logger.warning(f"Model '{model_name}' exhausted retries on network disconnect/timeout: {e}")
-                        break
+                        raise HighDemandException(f"Model '{model_name}' timed out / disconnected: {e}") from e
 
                 is_503 = "503" in err_str or "high demand" in err_str or "unavailable" in err_str or "overloaded" in err_str
                 is_429 = "429" in err_str or "quota" in err_str or "exhausted" in err_str or "resourceexhausted" in err_str or "rate limit" in err_str or "too many requests" in err_str

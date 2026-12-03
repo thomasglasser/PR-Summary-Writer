@@ -135,6 +135,53 @@ class TestSummarizerDelayAndQuota(unittest.TestCase):
         with self.assertRaises(QuotaExceededException):
             self.summarizer._call_model_with_retry("gemini-3.7-flash", "test prompt", max_retries=2)
 
+    @patch("src.summarizer.time.sleep")
+    def test_call_model_raises_high_demand_exception_on_504_when_thinking_disabled(self, mock_sleep):
+        from src.summarizer import HighDemandException
+        zero_budget_config = SummaryConfig(
+            github_token="fake-token",
+            gemini_api_key="fake-key",
+            github_repository="owner/repo",
+            pr_number=1,
+            model_name="auto",
+            thinking_budget=0,
+        )
+        with patch("src.summarizer.genai.Client") as mock_client_cls:
+            summarizer = PRSummarizer(zero_budget_config)
+            # Verify 120s (120_000 ms) timeout is configured on the client
+            _, kwargs = mock_client_cls.call_args
+            self.assertEqual(kwargs["http_options"].timeout, 120_000)
+
+            summarizer.client.models.generate_content.side_effect = Exception(
+                "504 DEADLINE_EXCEEDED. {'error': {'code': 504, 'message': 'Deadline expired before operation could complete.', 'status': 'DEADLINE_EXCEEDED'}}"
+            )
+            with self.assertRaises(HighDemandException):
+                summarizer._call_model_with_retry("gemini-4-hydrogen", "test prompt", max_retries=2)
+
+            # Should fail over immediately without retrying another 120s on the same model
+            self.assertEqual(summarizer.client.models.generate_content.call_count, 1)
+            mock_sleep.assert_not_called()
+
+    @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-4-hydrogen", "gemini-3.8-flash"])
+    def test_generate_summary_raises_high_demand_when_all_models_504(self, mock_resolve_models):
+        from src.summarizer import HighDemandException
+        zero_budget_config = SummaryConfig(
+            github_token="fake-token",
+            gemini_api_key="fake-key",
+            github_repository="owner/repo",
+            pr_number=1,
+            model_name="auto",
+            thinking_budget=0,
+        )
+        with patch("src.summarizer.genai.Client"):
+            summarizer = PRSummarizer(zero_budget_config)
+            summarizer.client.models.generate_content.side_effect = Exception(
+                "504 DEADLINE_EXCEEDED. {'error': {'code': 504, 'message': 'Deadline expired before operation could complete.', 'status': 'DEADLINE_EXCEEDED'}}"
+            )
+            with self.assertRaises(HighDemandException):
+                summarizer.generate_summary("Title", "main", "feat", "diff", ["file.txt"])
+            self.assertEqual(summarizer.client.models.generate_content.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
