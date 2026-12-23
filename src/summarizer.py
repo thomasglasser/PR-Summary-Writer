@@ -9,7 +9,7 @@ from google.genai.errors import APIError
 from src.config import SummaryConfig
 from src.diff_parser import split_diff_into_batches
 from src.models_resolver import resolve_candidate_models, resolve_model_name
-from src.prompt import SUMMARY_SYSTEM_PROMPT, build_user_prompt
+from src.prompt import SUMMARY_SYSTEM_PROMPT, build_user_prompt, build_consolidation_prompt
 
 logger = logging.getLogger("pr_summary.synthesizer")
 
@@ -201,6 +201,30 @@ class PRSummarizer:
                     total_batches=total_batches,
                 )
             raise RuntimeError(f"All candidate models failed to generate summary. Last error: {last_error}")
+
+        if total_batches > 1 and current_summary:
+            consolidation_prompt = build_consolidation_prompt(
+                pr_title=pr_title,
+                pr_base=pr_base,
+                pr_head=pr_head,
+                draft_summary=current_summary,
+                file_list=file_list,
+                total_batches=total_batches,
+            )
+            models_for_polish = [m for m in candidate_models if m not in quota_exhausted_models]
+            for model_name in models_for_polish:
+                logger.info(
+                    f"Running final consolidation pass across {total_batches} batches with model '{model_name}'..."
+                )
+                try:
+                    polished = self._call_model_with_retry(model_name, consolidation_prompt, max_retries=2)
+                    if polished and polished.strip():
+                        return polished.strip()
+                except Exception as e:
+                    logger.warning(
+                        f"Consolidation pass failed with model '{model_name}': {e}. Trying next candidate or keeping merged draft."
+                    )
+            logger.warning("Final consolidation pass unavailable; returning merged multi-batch summary draft.")
 
         return current_summary or ""
 

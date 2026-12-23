@@ -196,13 +196,39 @@ class TestSummarizerDelayAndQuota(unittest.TestCase):
             mock_call.side_effect = [
                 QuotaExceededException("Daily quota hit"),
                 "## Summary\nBatch 1",
-                "## Summary\nBatch 1 + 2",
+                "## Summary\nBatch 1 + 2 draft",
+                "## Summary\nConsolidated Batch 1 + 2",
             ]
             res = self.summarizer.generate_summary("Title", "main", "feat", "full diff", ["src/A.java", "src/B.java"])
-            self.assertEqual(res, "## Summary\nBatch 1 + 2")
-            # Batch 2 must skip quota-exhausted gemini-helium and go straight to gemini-4-hydrogen
+            self.assertEqual(res, "## Summary\nConsolidated Batch 1 + 2")
+            # Batch 2 and consolidation must skip quota-exhausted gemini-helium and go straight to gemini-4-hydrogen
             called_models = [c.args[0] for c in mock_call.call_args_list]
-            self.assertEqual(called_models, ["gemini-helium", "gemini-4-hydrogen", "gemini-4-hydrogen"])
+            self.assertEqual(
+                called_models,
+                ["gemini-helium", "gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-4-hydrogen"],
+            )
+            # Final call should be the consolidation prompt containing the merged draft
+            self.assertIn("Consolidation & Deduplication Instructions", mock_call.call_args_list[3].args[1])
+            self.assertIn("Batch 1 + 2 draft", mock_call.call_args_list[3].args[1])
+
+    @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-helium"])
+    @patch("src.summarizer.split_diff_into_batches")
+    def test_generate_summary_keeps_merged_draft_when_consolidation_fails(
+        self, mock_split, mock_resolve_models
+    ):
+        from src.summarizer import HighDemandException
+        mock_split.return_value = [
+            ("diff batch 1", ["src/A.java"]),
+            ("diff batch 2", ["src/B.java"]),
+        ]
+        with patch.object(self.summarizer, "_call_model_with_retry") as mock_call:
+            mock_call.side_effect = [
+                "## Summary\nBatch 1",
+                "## Summary\nMerged Draft",
+                HighDemandException("503 on polish"),
+            ]
+            res = self.summarizer.generate_summary("Title", "main", "feat", "full diff", ["src/A.java", "src/B.java"])
+            self.assertEqual(res, "## Summary\nMerged Draft")
 
     @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-helium"])
     @patch("src.summarizer.split_diff_into_batches")

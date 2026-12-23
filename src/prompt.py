@@ -147,3 +147,39 @@ def build_user_prompt(
         ])
 
     return "\n".join(prompt_parts)
+
+
+def build_consolidation_prompt(
+    pr_title: str,
+    pr_base: str,
+    pr_head: str,
+    draft_summary: str,
+    file_list: list[str],
+    total_batches: int,
+) -> str:
+    """Builds a lightweight final polish prompt to deduplicate and unify a multi-batch draft summary."""
+    files_str = "\n".join(f"- `{f}`" for f in file_list[:MAX_PROMPT_FILES])
+    if len(file_list) > MAX_PROMPT_FILES:
+        files_str += f"\n- ... and {len(file_list) - MAX_PROMPT_FILES} more files"
+
+    return "\n".join([
+        f"Pull Request Title: {pr_title}",
+        f"Base Branch: {pr_base}",
+        f"Head Branch: {pr_head}",
+        "",
+        f"Modified Files ({len(file_list)} total across {total_batches} diff batches):",
+        files_str,
+        "",
+        "Draft Merged Summary (synthesized across multiple batches):",
+        "```markdown",
+        draft_summary.strip(),
+        "```",
+        "",
+        "### Consolidation & Deduplication Instructions:",
+        "The draft above was built incrementally across multiple diff batches. Perform a single final editorial pass so it reads as one cohesive PR summary:",
+        "1. **Merge Overlapping Sections**: Combine fragmented or duplicate domain headings that cover the same feature area into clear, non-overlapping domains.",
+        "2. **Eliminate Repetition**: Deduplicate or tighten bullet points that restate the same feature, safeguard, or fix across batches.",
+        "3. **Unify the Overview**: Rewrite `## Summary` (1–2 narrative paragraphs) so it captures the overarching arc of the entire PR rather than stitched batch notes.",
+        "4. **Preserve Distinct Changes**: Do NOT drop genuinely distinct features, fixes, or removals, and do NOT invent anything not supported by the draft.",
+        "5. Follow all output formatting guidelines (start directly with `## Summary`, no file laundry lists, no code dumps, no conversational filler).",
+    ])
