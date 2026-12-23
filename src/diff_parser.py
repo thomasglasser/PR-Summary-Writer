@@ -31,7 +31,7 @@ IGNORED_PATH_PATTERNS = [
 ]
 
 
-MAX_SUMMARY_DIFF_CHARS = 120_000
+MAX_SUMMARY_DIFF_CHARS = 250_000
 
 
 def is_summarizable_file(file_path: str) -> bool:
@@ -48,7 +48,7 @@ def is_summarizable_file(file_path: str) -> bool:
     return True
 
 
-def filter_diff_for_summary(raw_diff: str) -> Tuple[str, List[str], List[str]]:
+def filter_diff_for_summary(raw_diff: str, truncate: bool = True) -> Tuple[str, List[str], List[str]]:
     """
     Parses a unified diff, keeping only summarizable files.
     Returns:
@@ -82,8 +82,57 @@ def filter_diff_for_summary(raw_diff: str) -> Tuple[str, List[str], List[str]]:
 
     combined_diff = "".join(included_chunks)
 
-    # If the combined diff exceeds MAX_SUMMARY_DIFF_CHARS, intelligently truncate large hunks
-    if len(combined_diff) > MAX_SUMMARY_DIFF_CHARS:
+    # Optionally truncate combined diff for callers expecting a single bounded string
+    if truncate and len(combined_diff) > MAX_SUMMARY_DIFF_CHARS:
         combined_diff = combined_diff[:MAX_SUMMARY_DIFF_CHARS] + "\n\n... [Diff truncated for context length] ...\n"
 
     return combined_diff, included_files, ignored_files
+
+
+def split_diff_into_batches(
+    diff_text: str,
+    max_chars_per_batch: int = MAX_SUMMARY_DIFF_CHARS,
+) -> List[Tuple[str, List[str]]]:
+    """
+    Splits a unified diff into ordered (batch_diff_text, batch_file_list) batches
+    respecting `diff --git ` file boundaries so large PRs can be summarized iteratively
+    without silently dropping trailing files.
+
+    If an individual file chunk exceeds `max_chars_per_batch`, only that file chunk is
+    truncated so other files in the PR remain intact.
+    """
+    if not diff_text or not diff_text.strip():
+        return []
+
+    file_chunks = [c for c in re.split(r"(?=^diff --git )", diff_text, flags=re.MULTILINE) if c.strip()]
+    if not file_chunks:
+        return []
+
+    batches: List[Tuple[str, List[str]]] = []
+    current_chunks: List[str] = []
+    current_files: List[str] = []
+    current_len = 0
+
+    for chunk in file_chunks:
+        match = re.search(r"^diff --git a/(.*?) b/(.*?)$", chunk, re.MULTILINE)
+        file_path = match.group(2) if match else None
+
+        if len(chunk) > max_chars_per_batch:
+            chunk = chunk[:max_chars_per_batch] + "\n\n... [File diff truncated for context length] ...\n"
+
+        chunk_len = len(chunk)
+        if current_chunks and current_len + chunk_len > max_chars_per_batch:
+            batches.append(("".join(current_chunks), current_files))
+            current_chunks = []
+            current_files = []
+            current_len = 0
+
+        current_chunks.append(chunk)
+        if file_path:
+            current_files.append(file_path)
+        current_len += chunk_len
+
+    if current_chunks:
+        batches.append(("".join(current_chunks), current_files))
+
+    return batches

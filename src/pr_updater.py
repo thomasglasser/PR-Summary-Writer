@@ -19,12 +19,66 @@ END_TAG_REGEX = re.compile(
     re.IGNORECASE,
 )
 STICKY_COMMENT_TAG = "<!-- PR-SUMMARY-WRITER:STICKY-COMMENT -->"
+STALE_FOOTER_TAG = "<!-- PR-SUMMARY-WRITER:STALE-FOOTER -->"
+STALE_FOOTER_REGEX = re.compile(
+    r"\n*<!--\s*PR-SUMMARY-WRITER:STALE-FOOTER\s*-->.*?$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def strip_stale_footer(summary_text: Optional[str]) -> str:
+    """Removes any stale/skipped-update footer block from an automated summary string."""
+    if not summary_text:
+        return ""
+    return STALE_FOOTER_REGEX.sub("", summary_text).strip()
+
+
+def format_stale_footer(
+    reason: str,
+    commit_sha: str = "",
+    completed_batches: int = 0,
+    total_batches: int = 1,
+) -> str:
+    """Builds a subtle single-line footer noting a skipped or partial summary update."""
+    short_sha = commit_sha.strip()[:7] if commit_sha else ""
+    sha_part = f" for `{short_sha}`" if short_sha else ""
+    if total_batches > 1 and completed_batches > 0:
+        msg = (
+            f"Summary may be incomplete — processed {completed_batches}/{total_batches} diff batches"
+            f"{sha_part} before hitting {reason}. Will catch up on the next push or `/summarize`."
+        )
+    else:
+        msg = (
+            f"Summary may be outdated — skipped update{sha_part} due to {reason}. "
+            "Will catch up on the next push or `/summarize`."
+        )
+    return f"{STALE_FOOTER_TAG}\n<sub>⏳ *{msg}*</sub>"
+
+
+def build_stale_summary(
+    existing_summary: Optional[str],
+    reason: str,
+    commit_sha: str = "",
+    completed_batches: int = 0,
+    total_batches: int = 1,
+) -> str:
+    """Appends (or replaces) a subtle stale footer on an existing summary, or returns just the footer notice."""
+    clean_base = strip_stale_footer(existing_summary)
+    footer = format_stale_footer(
+        reason=reason,
+        commit_sha=commit_sha,
+        completed_batches=completed_batches,
+        total_batches=total_batches,
+    )
+    if clean_base:
+        return f"{clean_base}\n\n{footer}"
+    return footer
 
 
 def extract_existing_summary(body: Optional[str]) -> Optional[str]:
     """
-    Extracts the existing automated summary text from between the marker tags in the PR body,
-    or None if no automated summary block is present.
+    Extracts the existing automated summary text from between the marker tags in the PR body
+    (with any stale footer stripped), or None if no automated summary content is present.
     """
     raw_body = (body or "").strip()
     if not raw_body:
@@ -34,7 +88,7 @@ def extract_existing_summary(body: Optional[str]) -> Optional[str]:
     end_match = END_TAG_REGEX.search(raw_body)
 
     if start_match and end_match and start_match.start() < end_match.end():
-        extracted = raw_body[start_match.end():end_match.start()].strip()
+        extracted = strip_stale_footer(raw_body[start_match.end():end_match.start()])
         return extracted if extracted else None
 
     return None
@@ -112,6 +166,32 @@ class PRUpdater:
         except Exception as e:
             logger.error(f"Failed to update sticky comment: {e}")
             raise
+
+    def mark_stale(
+        self,
+        reason: str,
+        commit_sha: str = "",
+        partial_summary: Optional[str] = None,
+        completed_batches: int = 0,
+        total_batches: int = 1,
+        target_mode: str = "description",
+    ) -> None:
+        """Adds or updates a subtle stale footer on the PR summary when generation is skipped or partial."""
+        base_summary = partial_summary if partial_summary is not None else self.get_existing_summary()
+        stale_content = build_stale_summary(
+            existing_summary=base_summary,
+            reason=reason,
+            commit_sha=commit_sha,
+            completed_batches=completed_batches,
+            total_batches=total_batches,
+        )
+        try:
+            if target_mode in ("description", "both"):
+                self.update_description(stale_content)
+            if target_mode in ("comment", "both"):
+                self.update_sticky_comment(stale_content)
+        except Exception as e:
+            logger.warning(f"Could not mark PR #{self.pr.number} summary as stale: {e}")
 
     def write_step_summary(self, summary_markdown: str) -> None:
         """Writes the generated summary to $GITHUB_STEP_SUMMARY for CI visibility."""

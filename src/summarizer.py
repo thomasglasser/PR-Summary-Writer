@@ -7,6 +7,7 @@ from google.genai import types
 from google.genai.errors import APIError
 
 from src.config import SummaryConfig
+from src.diff_parser import split_diff_into_batches
 from src.models_resolver import resolve_candidate_models, resolve_model_name
 from src.prompt import SUMMARY_SYSTEM_PROMPT, build_user_prompt
 
@@ -15,12 +16,32 @@ logger = logging.getLogger("pr_summary.synthesizer")
 
 class QuotaExceededException(RuntimeError):
     """Raised when Google Gemini API quota or rate limits are fully exhausted."""
-    pass
+    def __init__(
+        self,
+        message: str,
+        partial_summary: Optional[str] = None,
+        completed_batches: int = 0,
+        total_batches: int = 1,
+    ):
+        super().__init__(message)
+        self.partial_summary = partial_summary
+        self.completed_batches = completed_batches
+        self.total_batches = total_batches
 
 
 class HighDemandException(RuntimeError):
     """Raised when the Gemini model is experiencing temporary 503/504 high demand, deadline exceeded, or service unavailability."""
-    pass
+    def __init__(
+        self,
+        message: str,
+        partial_summary: Optional[str] = None,
+        completed_batches: int = 0,
+        total_batches: int = 1,
+    ):
+        super().__init__(message)
+        self.partial_summary = partial_summary
+        self.completed_batches = completed_batches
+        self.total_batches = total_batches
 
 
 def extract_retry_delay(error: Exception) -> Optional[float]:
@@ -83,46 +104,105 @@ class PRSummarizer:
     ) -> str:
         """
         Generates a conceptual summary and domain-grouped changelog for the given PR diff.
+        Large diffs exceeding MAX_SUMMARY_DIFF_CHARS are split on file boundaries and merged
+        iteratively so trailing files are not dropped.
         If existing_summary is provided, instructs the model to edit and update it rather than rewriting from scratch.
-        Tries top Flash candidate models, failing over immediately to alternatives on 429 quota exhaustion.
+        Tries top candidate models, failing over immediately to alternatives on 429/503/504.
         """
         candidate_models = resolve_candidate_models(self.client, self.config.model_name)
-        user_prompt = build_user_prompt(
-            pr_title=pr_title,
-            pr_base=pr_base,
-            pr_head=pr_head,
-            diff_text=diff_text,
-            file_list=file_list,
-            existing_summary=existing_summary,
-        )
+        batches = split_diff_into_batches(diff_text)
+        if not batches:
+            batches = [(diff_text, file_list)]
+        elif len(batches) == 1 and not batches[0][1]:
+            batches = [(batches[0][0], file_list)]
 
-        last_error: Optional[Exception] = None
-        encountered_429 = False
-        encountered_503 = False
+        total_batches = len(batches)
+        if total_batches > 1:
+            logger.info(
+                f"Large PR diff ({len(diff_text)} chars, {len(file_list)} files) split into "
+                f"{total_batches} batch(es) for iterative synthesis."
+            )
 
-        for model_name in candidate_models:
-            logger.info(f"Running Gemini summary synthesis with model '{model_name}'...")
-            try:
-                summary_text = self._call_model_with_retry(model_name, user_prompt, max_retries=2)
-                if summary_text and summary_text.strip():
-                    return summary_text.strip()
-            except QuotaExceededException as qe:
-                encountered_429 = True
-                last_error = qe
-                logger.warning(f"Model '{model_name}' quota exhausted. Failing over immediately to next candidate model...")
-            except HighDemandException as hde:
-                encountered_503 = True
-                last_error = hde
-                logger.warning(f"Model '{model_name}' experiencing high demand. Failing over immediately to next candidate model...")
-            except Exception as e:
-                logger.warning(f"Model '{model_name}' failed to generate summary: {e}")
-                last_error = e
+        current_summary = existing_summary
+        quota_exhausted_models: set[str] = set()
+        total_files = len(file_list)
 
-        if encountered_429:
-            raise QuotaExceededException(f"All candidate models exhausted API quota. Last error: {last_error}")
-        if encountered_503:
-            raise HighDemandException(f"All candidate models experienced high demand. Last error: {last_error}")
-        raise RuntimeError(f"All candidate models failed to generate summary. Last error: {last_error}")
+        for batch_idx, (batch_diff, batch_files) in enumerate(batches):
+            effective_batch_files = batch_files if batch_files else file_list
+            if total_batches > 1:
+                logger.info(
+                    f"Synthesizing diff batch {batch_idx + 1}/{total_batches} "
+                    f"({len(batch_diff)} chars, {len(effective_batch_files)} files)..."
+                )
+                user_prompt = build_user_prompt(
+                    pr_title=pr_title,
+                    pr_base=pr_base,
+                    pr_head=pr_head,
+                    diff_text=batch_diff,
+                    file_list=effective_batch_files,
+                    existing_summary=current_summary,
+                    batch_index=batch_idx + 1,
+                    total_batches=total_batches,
+                    total_files=total_files,
+                )
+            else:
+                user_prompt = build_user_prompt(
+                    pr_title=pr_title,
+                    pr_base=pr_base,
+                    pr_head=pr_head,
+                    diff_text=batch_diff,
+                    file_list=effective_batch_files,
+                    existing_summary=current_summary,
+                )
+
+            models_for_batch = [m for m in candidate_models if m not in quota_exhausted_models]
+            last_error: Optional[Exception] = None
+            encountered_429 = False
+            encountered_503 = False
+            batch_result: Optional[str] = None
+
+            for model_name in models_for_batch:
+                logger.info(f"Running Gemini summary synthesis with model '{model_name}'...")
+                try:
+                    summary_text = self._call_model_with_retry(model_name, user_prompt, max_retries=2)
+                    if summary_text and summary_text.strip():
+                        batch_result = summary_text.strip()
+                        break
+                except QuotaExceededException as qe:
+                    encountered_429 = True
+                    quota_exhausted_models.add(model_name)
+                    last_error = qe
+                    logger.warning(f"Model '{model_name}' quota exhausted. Failing over immediately to next candidate model...")
+                except HighDemandException as hde:
+                    encountered_503 = True
+                    last_error = hde
+                    logger.warning(f"Model '{model_name}' experiencing high demand. Failing over immediately to next candidate model...")
+                except Exception as e:
+                    logger.warning(f"Model '{model_name}' failed to generate summary: {e}")
+                    last_error = e
+
+            if batch_result is not None:
+                current_summary = batch_result
+                continue
+
+            partial_summary = current_summary if batch_idx > 0 else None
+            if not models_for_batch or encountered_429:
+                raise QuotaExceededException(
+                    f"All candidate models exhausted API quota. Last error: {last_error}",
+                    partial_summary=partial_summary,
+                    completed_batches=batch_idx,
+                    total_batches=total_batches,
+                )
+            if encountered_503:
+                raise HighDemandException(
+                    f"All candidate models experienced high demand. Last error: {last_error}",
+                    partial_summary=partial_summary,
+                    completed_batches=batch_idx,
+                    total_batches=total_batches,
+                )
+            raise RuntimeError(f"All candidate models failed to generate summary. Last error: {last_error}")
+
+        return current_summary or ""
 
     def _call_model_with_retry(self, model_name: str, user_prompt: str, max_retries: int = 2) -> str:
         attempt = 0

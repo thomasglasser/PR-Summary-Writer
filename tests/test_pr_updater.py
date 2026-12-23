@@ -3,9 +3,12 @@ from unittest.mock import MagicMock
 from src.pr_updater import (
     update_pr_description_text,
     extract_existing_summary,
+    strip_stale_footer,
+    build_stale_summary,
     PRUpdater,
     START_TAG,
     END_TAG,
+    STALE_FOOTER_TAG,
 )
 
 
@@ -82,6 +85,53 @@ class TestPRUpdater(unittest.TestCase):
         self.assertIn("Footer note", updated)
         self.assertNotIn("Old text", updated)
         self.assertIn(new_summary, updated)
+
+    def test_extract_existing_summary_strips_stale_footer(self):
+        stale = build_stale_summary("## Summary\nPrior summary.", "temporary AI high demand", "abcdef123456")
+        body = f"Human notes\n\n{START_TAG}\n{stale}\n{END_TAG}\n\nOutro"
+        self.assertEqual(extract_existing_summary(body), "## Summary\nPrior summary.")
+
+    def test_extract_existing_summary_returns_none_for_footer_only(self):
+        footer_only = build_stale_summary(None, "AI API quota/rate limits", "abcdef123456")
+        body = f"{START_TAG}\n{footer_only}\n{END_TAG}"
+        self.assertIsNone(extract_existing_summary(body))
+
+    def test_build_stale_summary_replaces_existing_footer_without_stacking(self):
+        first = build_stale_summary("## Summary\nBase.", "temporary AI high demand", "1111111")
+        second = build_stale_summary(first, "AI API quota/rate limits", "2222222")
+        self.assertEqual(second.count(STALE_FOOTER_TAG), 1)
+        self.assertIn("2222222", second)
+        self.assertNotIn("1111111", second)
+        self.assertEqual(strip_stale_footer(second), "## Summary\nBase.")
+
+    def test_build_stale_summary_partial_batch_message(self):
+        stale = build_stale_summary(
+            "## Summary\nPartial.",
+            "temporary AI high demand",
+            commit_sha="deadbeef99",
+            completed_batches=2,
+            total_batches=3,
+        )
+        self.assertIn("processed 2/3 diff batches", stale)
+        self.assertIn("deadbee", stale)
+
+    def test_prupdater_mark_stale_and_clear_on_success(self):
+        mock_pr = MagicMock()
+        mock_pr.number = 42
+        mock_pr.body = f"Notes\n\n{START_TAG}\n## Summary\nOld.\n{END_TAG}"
+        updater = PRUpdater(mock_pr)
+        updater.mark_stale("temporary AI high demand", commit_sha="abc1234567")
+
+        edited_body = mock_pr.edit.call_args.kwargs["body"]
+        self.assertIn(STALE_FOOTER_TAG, edited_body)
+        self.assertIn("abc1234", edited_body)
+        self.assertIn("Notes", edited_body)
+
+        mock_pr.body = edited_body
+        updater.update_description("## Summary\nFresh.")
+        cleared_body = mock_pr.edit.call_args.kwargs["body"]
+        self.assertNotIn(STALE_FOOTER_TAG, cleared_body)
+        self.assertIn("## Summary\nFresh.", cleared_body)
 
 
 if __name__ == "__main__":

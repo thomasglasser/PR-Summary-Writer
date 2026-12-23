@@ -85,18 +85,19 @@ def main():
     # Fetch raw diff via REST API
     target_token = auth_manager.get_token_for_repo(config.github_repository) or config.github_token or ""
     raw_diff = fetch_pr_diff(pr.url, target_token, pr=pr)
+    head_sha = (getattr(getattr(pr, "head", None), "sha", "") or "")[:7]
 
-    # Filter diff
-    filtered_diff, included_files, ignored_files = filter_diff_for_summary(raw_diff)
+    # Filter diff (keep untruncated so PRSummarizer can batch large PRs on file boundaries)
+    filtered_diff, included_files, ignored_files = filter_diff_for_summary(raw_diff, truncate=False)
     logger.info(f"Diff filtered: {len(included_files)} file(s) included, {len(ignored_files)} ignored.")
 
     if not included_files:
         logger.info("No summarizable source files modified in this PR. Skipping summary.")
         return
 
+    updater = PRUpdater(pr)
     try:
         # Check for existing summary in PR body to allow iterative refinement
-        updater = PRUpdater(pr)
         existing_summary = updater.get_existing_summary()
         if existing_summary:
             logger.info("Found existing automated summary in PR description; performing iterative update.")
@@ -134,7 +135,15 @@ def main():
 
     except QuotaExceededException as qe:
         logger.warning(f"Quota error: {qe}")
-        PRUpdater(pr).write_step_summary("⚠️ **PR Summary Writer**: Skipped AI summary generation because Google Gemini API quota or rate limits are exhausted for today.")
+        updater.mark_stale(
+            reason="AI API quota/rate limits",
+            commit_sha=head_sha,
+            partial_summary=qe.partial_summary,
+            completed_batches=qe.completed_batches,
+            total_batches=qe.total_batches,
+            target_mode=config.target_mode,
+        )
+        updater.write_step_summary("⚠️ **PR Summary Writer**: Skipped AI summary generation because Google Gemini API quota or rate limits are exhausted for today.")
         if target_comment:
             try:
                 target_comment.create_reaction("confused")
@@ -144,7 +153,15 @@ def main():
         sys.exit(0)
     except HighDemandException as hde:
         logger.warning(f"High demand error: {hde}")
-        PRUpdater(pr).write_step_summary("⏳ **PR Summary Writer**: Skipped AI summary generation because the Gemini model is experiencing temporary high demand.")
+        updater.mark_stale(
+            reason="temporary AI high demand",
+            commit_sha=head_sha,
+            partial_summary=hde.partial_summary,
+            completed_batches=hde.completed_batches,
+            total_batches=hde.total_batches,
+            target_mode=config.target_mode,
+        )
+        updater.write_step_summary("⏳ **PR Summary Writer**: Skipped AI summary generation because the Gemini model is experiencing temporary high demand.")
         if target_comment:
             try:
                 target_comment.create_reaction("confused")

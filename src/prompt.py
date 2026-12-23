@@ -71,6 +71,9 @@ Decouples background job processing from the primary application server: backgro
 """
 
 
+MAX_PROMPT_FILES = 300
+
+
 def build_user_prompt(
     pr_title: str,
     pr_base: str,
@@ -78,18 +81,31 @@ def build_user_prompt(
     diff_text: str,
     file_list: list[str],
     existing_summary: str | None = None,
+    batch_index: int | None = None,
+    total_batches: int | None = None,
+    total_files: int | None = None,
 ) -> str:
     """Builds the prompt payload containing PR metadata, the filtered diff, and optional prior summary to update."""
-    files_str = "\n".join(f"- `{f}`" for f in file_list[:50])
-    if len(file_list) > 50:
-        files_str += f"\n- ... and {len(file_list) - 50} more files"
+    files_str = "\n".join(f"- `{f}`" for f in file_list[:MAX_PROMPT_FILES])
+    if len(file_list) > MAX_PROMPT_FILES:
+        files_str += f"\n- ... and {len(file_list) - MAX_PROMPT_FILES} more files"
+
+    is_multi_batch = bool(total_batches and total_batches > 1 and batch_index is not None)
+    if is_multi_batch:
+        total_file_count = total_files if total_files is not None else len(file_list)
+        files_header = (
+            f"Diff Batch {batch_index}/{total_batches} — Modified Files in This Batch "
+            f"({len(file_list)} of {total_file_count} total PR files):"
+        )
+    else:
+        files_header = f"Modified Files ({len(file_list)} total):"
 
     prompt_parts = [
         f"Pull Request Title: {pr_title}",
         f"Base Branch: {pr_base}",
         f"Head Branch: {pr_head}",
         "",
-        f"Modified Files ({len(file_list)} total):",
+        files_header,
         files_str,
         "",
         "Diff Content:",
@@ -108,12 +124,21 @@ def build_user_prompt(
             "```",
             "",
             "### Instructions for Updating the Summary:",
-            "An automated summary already exists for this Pull Request (provided above). Update it against the latest diff rather than rewriting from scratch:",
+            (
+                f"This is batch {batch_index} of {total_batches} for a large Pull Request. Merge the changes in this batch into the summary above without losing previously summarized work:"
+                if is_multi_batch
+                else "An automated summary already exists for this Pull Request (provided above). Update it against the latest diff rather than rewriting from scratch:"
+            ),
             "1. **Preserve Unchanged Work**: Retain existing domain groupings, explanations, and bullet points that still accurately describe the PR.",
             "2. **Incorporate New Changes**: Add new bullet points or new domain sections for features, fixes, or files newly introduced in the diff.",
             "3. **Reflect Modifications & Removals**: If previously summarized behavior or code was modified, refactored, or reverted in the diff, update or remove those specific bullet points accordingly.",
             "4. **Update the Overview**: Adjust the high-level `## Summary` narrative so it accurately synthesizes the full, current scope of the PR.",
             "5. Follow all output formatting guidelines (start directly with `## Summary`).",
+        ])
+    elif is_multi_batch:
+        prompt_parts.extend([
+            "",
+            f"This is batch {batch_index} of {total_batches} for a large Pull Request. Synthesize the changes in this batch into a conceptual Summary and domain-grouped Main Changes following the established format guidelines; subsequent batches will be merged into this summary.",
         ])
     else:
         prompt_parts.extend([

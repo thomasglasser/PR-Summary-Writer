@@ -182,6 +182,71 @@ class TestSummarizerDelayAndQuota(unittest.TestCase):
                 summarizer.generate_summary("Title", "main", "feat", "diff", ["file.txt"])
             self.assertEqual(summarizer.client.models.generate_content.call_count, 2)
 
+    @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-helium", "gemini-4-hydrogen"])
+    @patch("src.summarizer.split_diff_into_batches")
+    def test_generate_summary_merges_multiple_batches_and_skips_quota_exhausted_model(
+        self, mock_split, mock_resolve_models
+    ):
+        from src.summarizer import QuotaExceededException
+        mock_split.return_value = [
+            ("diff batch 1", ["src/A.java"]),
+            ("diff batch 2", ["src/B.java"]),
+        ]
+        with patch.object(self.summarizer, "_call_model_with_retry") as mock_call:
+            mock_call.side_effect = [
+                QuotaExceededException("Daily quota hit"),
+                "## Summary\nBatch 1",
+                "## Summary\nBatch 1 + 2",
+            ]
+            res = self.summarizer.generate_summary("Title", "main", "feat", "full diff", ["src/A.java", "src/B.java"])
+            self.assertEqual(res, "## Summary\nBatch 1 + 2")
+            # Batch 2 must skip quota-exhausted gemini-helium and go straight to gemini-4-hydrogen
+            called_models = [c.args[0] for c in mock_call.call_args_list]
+            self.assertEqual(called_models, ["gemini-helium", "gemini-4-hydrogen", "gemini-4-hydrogen"])
+
+    @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-helium"])
+    @patch("src.summarizer.split_diff_into_batches")
+    def test_generate_summary_exposes_partial_summary_when_later_batch_fails(
+        self, mock_split, mock_resolve_models
+    ):
+        from src.summarizer import HighDemandException
+        mock_split.return_value = [
+            ("diff batch 1", ["src/A.java"]),
+            ("diff batch 2", ["src/B.java"]),
+            ("diff batch 3", ["src/C.java"]),
+        ]
+        with patch.object(self.summarizer, "_call_model_with_retry") as mock_call:
+            mock_call.side_effect = [
+                "## Summary\nAfter batch 1",
+                HighDemandException("503 high demand"),
+            ]
+            with self.assertRaises(HighDemandException) as ctx:
+                self.summarizer.generate_summary(
+                    "Title", "main", "feat", "full diff", ["src/A.java", "src/B.java", "src/C.java"]
+                )
+            self.assertEqual(ctx.exception.partial_summary, "## Summary\nAfter batch 1")
+            self.assertEqual(ctx.exception.completed_batches, 1)
+            self.assertEqual(ctx.exception.total_batches, 3)
+
+    def test_build_user_prompt_lists_up_to_300_files_and_batch_header(self):
+        from src.prompt import build_user_prompt
+        files = [f"src/File{i}.java" for i in range(300)]
+        prompt = build_user_prompt(
+            pr_title="Massive Refactor",
+            pr_base="main",
+            pr_head="refactor",
+            diff_text="diff",
+            file_list=files,
+            existing_summary="## Summary\nBatch 1 done.",
+            batch_index=2,
+            total_batches=3,
+            total_files=300,
+        )
+        self.assertIn("src/File299.java", prompt)
+        self.assertNotIn("more files", prompt)
+        self.assertIn("Diff Batch 2/3", prompt)
+        self.assertIn("This is batch 2 of 3 for a large Pull Request", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
