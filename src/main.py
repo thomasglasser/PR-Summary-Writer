@@ -5,7 +5,7 @@ import requests
 
 from src.config import SummaryConfig
 from src.github_auth import GitHubAuthManager
-from src.diff_parser import filter_diff_for_summary
+from src.diff_parser import filter_diff_for_summary, compact_diff_for_summary
 from src.summarizer import PRSummarizer, QuotaExceededException, HighDemandException
 from src.pr_updater import PRUpdater
 
@@ -87,13 +87,19 @@ def main():
     raw_diff = fetch_pr_diff(pr.url, target_token, pr=pr)
     head_sha = (getattr(getattr(pr, "head", None), "sha", "") or "")[:7]
 
-    # Filter diff (keep untruncated so PRSummarizer can batch large PRs on file boundaries)
+    # Filter and compact diff so large PRs fit into fewer, faster batches without losing conceptual signal
     filtered_diff, included_files, ignored_files = filter_diff_for_summary(raw_diff, truncate=False)
     logger.info(f"Diff filtered: {len(included_files)} file(s) included, {len(ignored_files)} ignored.")
 
     if not included_files:
         logger.info("No summarizable source files modified in this PR. Skipping summary.")
         return
+
+    compacted_diff = compact_diff_for_summary(filtered_diff)
+    if filtered_diff:
+        reduction = max(0, round((1 - (len(compacted_diff) / len(filtered_diff))) * 100))
+        logger.info(f"Diff compacted: {len(filtered_diff):,} -> {len(compacted_diff):,} chars (-{reduction}%).")
+    filtered_diff = compacted_diff
 
     updater = PRUpdater(pr)
     try:

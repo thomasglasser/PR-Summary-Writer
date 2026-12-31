@@ -167,6 +167,19 @@ class PRUpdater:
             logger.error(f"Failed to update sticky comment: {e}")
             raise
 
+    def get_existing_sticky_summary(self) -> Optional[str]:
+        """Extracts existing summary text from the sticky PR comment if present."""
+        try:
+            for comment in self.pr.get_issue_comments():
+                body = comment.body or ""
+                if STICKY_COMMENT_TAG in body:
+                    content = body.replace(STICKY_COMMENT_TAG, "", 1)
+                    cleaned = strip_stale_footer(content)
+                    return cleaned if cleaned else None
+        except Exception as e:
+            logger.debug(f"Could not read existing sticky comment: {e}")
+        return None
+
     def mark_stale(
         self,
         reason: str,
@@ -177,19 +190,27 @@ class PRUpdater:
         target_mode: str = "description",
     ) -> None:
         """Adds or updates a subtle stale footer on the PR summary when generation is skipped or partial."""
-        base_summary = partial_summary if partial_summary is not None else self.get_existing_summary()
-        stale_content = build_stale_summary(
-            existing_summary=base_summary,
-            reason=reason,
-            commit_sha=commit_sha,
-            completed_batches=completed_batches,
-            total_batches=total_batches,
-        )
         try:
             if target_mode in ("description", "both"):
-                self.update_description(stale_content)
+                desc_base = partial_summary if partial_summary is not None else self.get_existing_summary()
+                desc_stale = build_stale_summary(
+                    existing_summary=desc_base,
+                    reason=reason,
+                    commit_sha=commit_sha,
+                    completed_batches=completed_batches,
+                    total_batches=total_batches,
+                )
+                self.update_description(desc_stale)
             if target_mode in ("comment", "both"):
-                self.update_sticky_comment(stale_content)
+                comment_base = partial_summary if partial_summary is not None else self.get_existing_sticky_summary()
+                comment_stale = build_stale_summary(
+                    existing_summary=comment_base,
+                    reason=reason,
+                    commit_sha=commit_sha,
+                    completed_batches=completed_batches,
+                    total_batches=total_batches,
+                )
+                self.update_sticky_comment(comment_stale)
         except Exception as e:
             logger.warning(f"Could not mark PR #{self.pr.number} summary as stale: {e}")
 

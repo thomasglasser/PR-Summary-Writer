@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from typing import Optional
 
 
+VALID_THINKING_LEVELS = ("minimal", "low", "medium", "high")
+
+
 @dataclass
 class SummaryConfig:
     gemini_api_key: str
@@ -17,7 +20,8 @@ class SummaryConfig:
     comment_author: str = ""
     comment_author_type: str = ""
     model_name: str = "auto"
-    thinking_budget: int = 0
+    thinking_level: str = "medium"
+    max_summary_seconds: int = 360
     target_mode: str = "description"  # "description", "comment", or "both"
     event_name: str = ""
 
@@ -97,13 +101,15 @@ class SummaryConfig:
             raise ValueError(f"Invalid or missing PR_NUMBER environment variable: '{pr_number_str}'")
 
         model_name = os.environ.get("MODEL_NAME", "auto").strip() or "auto"
-        thinking_budget_str = os.environ.get("THINKING_BUDGET", "0").strip().lower()
-        if thinking_budget_str in ("0", "off", "false", "none", "disable", "disabled", ""):
-            thinking_budget = 0
-        elif thinking_budget_str.isdigit():
-            thinking_budget = int(thinking_budget_str)
-        else:
-            thinking_budget = 0
+        thinking_level_raw = os.environ.get("THINKING_LEVEL", "medium").strip().lower()
+        thinking_level = thinking_level_raw if thinking_level_raw in VALID_THINKING_LEVELS else "medium"
+
+        max_summary_seconds_str = os.environ.get("MAX_SUMMARY_SECONDS", "").strip()
+        max_summary_seconds = (
+            int(max_summary_seconds_str)
+            if max_summary_seconds_str.isdigit() and int(max_summary_seconds_str) > 0
+            else 360
+        )
 
         target_mode = os.environ.get("TARGET_MODE", "description").strip().lower()
         if target_mode not in ("description", "comment", "both"):
@@ -121,7 +127,8 @@ class SummaryConfig:
             comment_author=comment_author,
             comment_author_type=comment_author_type,
             model_name=model_name,
-            thinking_budget=thinking_budget,
+            thinking_level=thinking_level,
+            max_summary_seconds=max_summary_seconds,
             target_mode=target_mode,
             event_name=event_name,
         )

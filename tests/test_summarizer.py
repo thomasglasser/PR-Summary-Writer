@@ -12,7 +12,7 @@ class TestSummarizerDelayAndQuota(unittest.TestCase):
             github_repository="owner/repo",
             pr_number=1,
             model_name="auto",
-            thinking_budget=1024
+            thinking_level="medium",
         )
         with patch("src.summarizer.genai.Client"):
             self.summarizer = PRSummarizer(self.config)
@@ -138,16 +138,16 @@ class TestSummarizerDelayAndQuota(unittest.TestCase):
     @patch("src.summarizer.time.sleep")
     def test_call_model_raises_high_demand_exception_on_504_when_thinking_disabled(self, mock_sleep):
         from src.summarizer import HighDemandException
-        zero_budget_config = SummaryConfig(
+        minimal_config = SummaryConfig(
             github_token="fake-token",
             gemini_api_key="fake-key",
             github_repository="owner/repo",
             pr_number=1,
             model_name="auto",
-            thinking_budget=0,
+            thinking_level="minimal",
         )
         with patch("src.summarizer.genai.Client") as mock_client_cls:
-            summarizer = PRSummarizer(zero_budget_config)
+            summarizer = PRSummarizer(minimal_config)
             # Verify 120s (120_000 ms) timeout is configured on the client
             _, kwargs = mock_client_cls.call_args
             self.assertEqual(kwargs["http_options"].timeout, 120_000)
@@ -165,22 +165,57 @@ class TestSummarizerDelayAndQuota(unittest.TestCase):
     @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-4-hydrogen", "gemini-3.8-flash"])
     def test_generate_summary_raises_high_demand_when_all_models_504(self, mock_resolve_models):
         from src.summarizer import HighDemandException
-        zero_budget_config = SummaryConfig(
+        minimal_config = SummaryConfig(
             github_token="fake-token",
             gemini_api_key="fake-key",
             github_repository="owner/repo",
             pr_number=1,
             model_name="auto",
-            thinking_budget=0,
+            thinking_level="minimal",
         )
         with patch("src.summarizer.genai.Client"):
-            summarizer = PRSummarizer(zero_budget_config)
+            summarizer = PRSummarizer(minimal_config)
             summarizer.client.models.generate_content.side_effect = Exception(
                 "504 DEADLINE_EXCEEDED. {'error': {'code': 504, 'message': 'Deadline expired before operation could complete.', 'status': 'DEADLINE_EXCEEDED'}}"
             )
             with self.assertRaises(HighDemandException):
                 summarizer.generate_summary("Title", "main", "feat", "diff", ["file.txt"])
             self.assertEqual(summarizer.client.models.generate_content.call_count, 2)
+
+    @patch("src.summarizer.time.sleep")
+    def test_call_model_downgrades_thinking_level_on_504(self, mock_sleep):
+        mock_response = MagicMock()
+        mock_response.candidates = []
+        mock_response.text = "Recovered summary"
+        self.summarizer.client.models.generate_content.side_effect = [
+            Exception("504 DEADLINE_EXCEEDED"),
+            mock_response,
+        ]
+        res = self.summarizer._call_model_with_retry(
+            "gemini-helium", "test prompt", max_retries=2, thinking_level="medium"
+        )
+        self.assertEqual(res, "Recovered summary")
+        first_cfg = self.summarizer.client.models.generate_content.call_args_list[0].kwargs["config"]
+        second_cfg = self.summarizer.client.models.generate_content.call_args_list[1].kwargs["config"]
+        self.assertEqual(first_cfg.thinking_config.thinking_level.value, "MEDIUM")
+        self.assertEqual(second_cfg.thinking_config.thinking_level.value, "LOW")
+
+    @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-helium", "gemini-4-hydrogen"])
+    @patch("src.summarizer.split_diff_into_batches")
+    def test_generate_summary_uses_high_thinking_for_consolidation(
+        self, mock_split, mock_resolve_models
+    ):
+        mock_split.return_value = [
+            ("diff batch 1", ["src/A.java"]),
+            ("diff batch 2", ["src/B.java"]),
+        ]
+        with patch.object(self.summarizer, "_call_model_with_retry") as mock_call:
+            mock_call.side_effect = ["B1", "B2", "Consolidated"]
+            res = self.summarizer.generate_summary("T", "main", "feat", "full", ["src/A.java", "src/B.java"])
+            self.assertEqual(res, "Consolidated")
+            self.assertEqual(mock_call.call_args_list[0].kwargs["thinking_level"], "medium")
+            self.assertEqual(mock_call.call_args_list[1].kwargs["thinking_level"], "medium")
+            self.assertEqual(mock_call.call_args_list[2].kwargs["thinking_level"], "high")
 
     @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-helium", "gemini-4-hydrogen"])
     @patch("src.summarizer.split_diff_into_batches")

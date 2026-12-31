@@ -3,6 +3,7 @@ from src.diff_parser import (
     MAX_SUMMARY_DIFF_CHARS,
     is_summarizable_file,
     filter_diff_for_summary,
+    compact_diff_for_summary,
     split_diff_into_batches,
 )
 
@@ -47,8 +48,49 @@ class TestDiffParser(unittest.TestCase):
         self.assertIn("+// new code", filtered_diff)
         self.assertNotIn("Binary files differ", filtered_diff)
 
-    def test_max_summary_diff_chars_raised(self):
-        self.assertEqual(MAX_SUMMARY_DIFF_CHARS, 250_000)
+    def test_max_summary_diff_chars_tuned(self):
+        self.assertEqual(MAX_SUMMARY_DIFF_CHARS, 120_000)
+
+    def test_compact_diff_for_summary_strips_noise_and_trims_context(self):
+        noisy_diff = (
+            "diff --git a/src/MyClass.java b/src/MyClass.java\n"
+            "index 1111111..2222222 100644\n"
+            "new file mode 100644\n"
+            "--- a/src/MyClass.java\n"
+            "+++ b/src/MyClass.java\n"
+            "@@ -1,9 +1,10 @@\n"
+            " ctx1\n"
+            " ctx2\n"
+            " ctx3\n"
+            "+newLine();\n"
+            " ctx4\n"
+            " ctx5\n"
+            " ctx6\n"
+        )
+        compacted = compact_diff_for_summary(noisy_diff, context_lines=1)
+        self.assertIn("diff --git a/src/MyClass.java b/src/MyClass.java", compacted)
+        self.assertIn("new file mode 100644", compacted)
+        self.assertNotIn("index 1111111..2222222", compacted)
+        self.assertNotIn("--- a/src/MyClass.java", compacted)
+        self.assertNotIn("+++ b/src/MyClass.java", compacted)
+        self.assertIn(" ctx3", compacted)
+        self.assertIn("+newLine();", compacted)
+        self.assertIn(" ctx4", compacted)
+        self.assertNotIn(" ctx1", compacted)
+        self.assertNotIn(" ctx6", compacted)
+
+    def test_compact_diff_for_summary_caps_oversized_file(self):
+        huge = (
+            "diff --git a/src/Huge.json b/src/Huge.json\n"
+            "--- a/src/Huge.json\n"
+            "+++ b/src/Huge.json\n"
+            "@@ -1 +1,500 @@\n"
+            + "".join(f"+  \"k{i}\": \"value_{i}\",\n" for i in range(400))
+        )
+        compacted = compact_diff_for_summary(huge, max_file_chars=500)
+        self.assertIn("lines omitted for summary compaction", compacted)
+        self.assertIn("+379 / -0", compacted)
+        self.assertLess(len(compacted), 800)
 
     def test_filter_diff_truncate_false_preserves_full_diff(self):
         big_chunk = (

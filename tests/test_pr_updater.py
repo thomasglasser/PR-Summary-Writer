@@ -133,6 +133,24 @@ class TestPRUpdater(unittest.TestCase):
         self.assertNotIn(STALE_FOOTER_TAG, cleared_body)
         self.assertIn("## Summary\nFresh.", cleared_body)
 
+    def test_prupdater_mark_stale_comment_mode_reads_sticky_comment(self):
+        from src.pr_updater import STICKY_COMMENT_TAG
+        existing_comment = MagicMock()
+        existing_comment.id = 99
+        existing_comment.body = f"{STICKY_COMMENT_TAG}\n## Summary\nSticky prior."
+        mock_pr = MagicMock()
+        mock_pr.number = 42
+        mock_pr.body = "PR body without marker"
+        mock_pr.get_issue_comments.return_value = [existing_comment]
+
+        updater = PRUpdater(mock_pr)
+        updater.mark_stale("temporary AI high demand", commit_sha="abc1234", target_mode="comment")
+
+        edited_comment = existing_comment.edit.call_args.kwargs["body"]
+        self.assertIn("Sticky prior.", edited_comment)
+        self.assertIn(STALE_FOOTER_TAG, edited_comment)
+        mock_pr.edit.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

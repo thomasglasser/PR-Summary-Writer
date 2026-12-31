@@ -31,7 +31,86 @@ IGNORED_PATH_PATTERNS = [
 ]
 
 
-MAX_SUMMARY_DIFF_CHARS = 250_000
+MAX_SUMMARY_DIFF_CHARS = 120_000
+MAX_FILE_DIFF_CHARS = 15_000
+SUMMARY_CONTEXT_LINES = 1
+
+
+def compact_diff_for_summary(
+    diff_text: str,
+    context_lines: int = SUMMARY_CONTEXT_LINES,
+    max_file_chars: int = MAX_FILE_DIFF_CHARS,
+) -> str:
+    """
+    Compacts a unified diff for conceptual PR summarization by:
+    - Stripping noisy metadata (`index`, `similarity index`, duplicate `---`/`+++` headers)
+      while keeping `diff --git`, mode changes, and rename headers.
+    - Trimming unchanged context lines inside each hunk to `context_lines` lines around changes.
+    - Capping oversized individual file diffs with an added/removed line count summary.
+    """
+    if not diff_text or not diff_text.strip():
+        return ""
+
+    file_chunks = [c for c in re.split(r"(?=^diff --git )", diff_text, flags=re.MULTILINE) if c.strip()]
+    compacted_chunks: List[str] = []
+
+    for chunk in file_chunks:
+        lines = chunk.splitlines()
+        out_lines: List[str] = []
+        hunk_lines: List[str] = []
+        in_hunk = False
+
+        def _flush_hunk() -> None:
+            if not hunk_lines:
+                return
+            changed_indices = [
+                i for i, l in enumerate(hunk_lines)
+                if l.startswith("+") or l.startswith("-")
+            ]
+            if not changed_indices:
+                return
+            keep = [False] * len(hunk_lines)
+            for idx in changed_indices:
+                start = max(0, idx - context_lines)
+                end = min(len(hunk_lines), idx + context_lines + 1)
+                for k in range(start, end):
+                    keep[k] = True
+            for i, l in enumerate(hunk_lines):
+                if keep[i]:
+                    out_lines.append(l)
+
+        for line in lines:
+            if line.startswith("diff --git "):
+                in_hunk = False
+                out_lines.append(line)
+            elif line.startswith("@@ "):
+                _flush_hunk()
+                hunk_lines = []
+                in_hunk = True
+                out_lines.append(line)
+            elif not in_hunk:
+                if line.startswith(("new file mode", "deleted file mode", "rename from", "rename to", "Binary files")):
+                    out_lines.append(line)
+                # Skip noisy `index ...`, `similarity index`, `---`, `+++`, etc.
+            else:
+                hunk_lines.append(line)
+
+        _flush_hunk()
+        compacted = "\n".join(out_lines) + "\n"
+
+        if len(compacted) > max_file_chars:
+            kept_prefix = compacted[:max_file_chars]
+            omitted = compacted[max_file_chars:]
+            omitted_added = sum(1 for l in omitted.splitlines() if l.startswith("+"))
+            omitted_removed = sum(1 for l in omitted.splitlines() if l.startswith("-"))
+            compacted = (
+                f"{kept_prefix}\n"
+                f"... [+{omitted_added} / -{omitted_removed} lines omitted for summary compaction] ...\n"
+            )
+
+        compacted_chunks.append(compacted)
+
+    return "".join(compacted_chunks)
 
 
 def is_summarizable_file(file_path: str) -> bool:
