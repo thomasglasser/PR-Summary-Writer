@@ -21,7 +21,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.github_repository, "owner/repo")
         self.assertEqual(cfg.pr_number, 42)
         self.assertEqual(cfg.thinking_level, "medium")
-        self.assertEqual(cfg.max_summary_seconds, 360)
+        self.assertEqual(cfg.max_summary_seconds, 720)
 
     @patch.dict(
         os.environ,

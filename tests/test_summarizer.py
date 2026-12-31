@@ -217,6 +217,25 @@ class TestSummarizerDelayAndQuota(unittest.TestCase):
             self.assertEqual(mock_call.call_args_list[1].kwargs["thinking_level"], "medium")
             self.assertEqual(mock_call.call_args_list[2].kwargs["thinking_level"], "high")
 
+    @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-helium"])
+    @patch("src.summarizer.split_diff_into_batches")
+    @patch("src.summarizer.time.monotonic", side_effect=[0.0, 0.0, 0.0, 710.0])
+    def test_generate_summary_sets_time_budget_reason(
+        self, mock_monotonic, mock_split, mock_resolve_models
+    ):
+        from src.summarizer import HighDemandException
+        mock_split.return_value = [
+            ("diff batch 1", ["src/A.java"]),
+            ("diff batch 2", ["src/B.java"]),
+        ]
+        with patch.object(self.summarizer, "_call_model_with_retry", return_value="## Summary\nB1"):
+            with self.assertRaises(HighDemandException) as ctx:
+                self.summarizer.generate_summary("T", "main", "feat", "full", ["src/A.java", "src/B.java"])
+            self.assertEqual(ctx.exception.reason, "the summary time budget")
+            self.assertEqual(ctx.exception.partial_summary, "## Summary\nB1")
+            self.assertEqual(ctx.exception.completed_batches, 1)
+            self.assertEqual(ctx.exception.total_batches, 2)
+
     @patch("src.summarizer.resolve_candidate_models", return_value=["gemini-helium", "gemini-4-hydrogen"])
     @patch("src.summarizer.split_diff_into_batches")
     def test_generate_summary_merges_multiple_batches_and_skips_quota_exhausted_model(

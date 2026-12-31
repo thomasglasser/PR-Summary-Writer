@@ -49,7 +49,7 @@ class TestDiffParser(unittest.TestCase):
         self.assertNotIn("Binary files differ", filtered_diff)
 
     def test_max_summary_diff_chars_tuned(self):
-        self.assertEqual(MAX_SUMMARY_DIFF_CHARS, 120_000)
+        self.assertEqual(MAX_SUMMARY_DIFF_CHARS, 180_000)
 
     def test_compact_diff_for_summary_strips_noise_and_trims_context(self):
         noisy_diff = (

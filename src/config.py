@@ -21,7 +21,7 @@ class SummaryConfig:
     comment_author_type: str = ""
     model_name: str = "auto"
     thinking_level: str = "medium"
-    max_summary_seconds: int = 360
+    max_summary_seconds: int = 720
     target_mode: str = "description"  # "description", "comment", or "both"
     event_name: str = ""
 
@@ -108,7 +108,7 @@ class SummaryConfig:
         max_summary_seconds = (
             int(max_summary_seconds_str)
             if max_summary_seconds_str.isdigit() and int(max_summary_seconds_str) > 0
-            else 360
+            else 720
         )
 
         target_mode = os.environ.get("TARGET_MODE", "description").strip().lower()

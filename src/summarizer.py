@@ -37,11 +37,13 @@ class HighDemandException(RuntimeError):
         partial_summary: Optional[str] = None,
         completed_batches: int = 0,
         total_batches: int = 1,
+        reason: Optional[str] = None,
     ):
         super().__init__(message)
         self.partial_summary = partial_summary
         self.completed_batches = completed_batches
         self.total_batches = total_batches
+        self.reason = reason
 
 
 def extract_retry_delay(error: Exception) -> Optional[float]:
@@ -156,7 +158,7 @@ class PRSummarizer:
         quota_exhausted_models: set[str] = set()
         model_cooldowns: dict[str, float] = {}
         total_files = len(file_list)
-        max_seconds = getattr(self.config, "max_summary_seconds", 360)
+        max_seconds = getattr(self.config, "max_summary_seconds", 720)
         deadline = time.monotonic() + max_seconds if isinstance(max_seconds, (int, float)) and max_seconds > 0 else None
         batch_thinking_level = getattr(self.config, "thinking_level", "medium")
 
@@ -167,6 +169,7 @@ class PRSummarizer:
                     partial_summary=current_summary,
                     completed_batches=batch_idx,
                     total_batches=total_batches,
+                    reason="the summary time budget",
                 )
 
             effective_batch_files = batch_files if batch_files else file_list

@@ -159,15 +159,19 @@ def main():
         sys.exit(0)
     except HighDemandException as hde:
         logger.warning(f"High demand error: {hde}")
+        stale_reason = getattr(hde, "reason", None) or "temporary AI high demand"
         updater.mark_stale(
-            reason="temporary AI high demand",
+            reason=stale_reason,
             commit_sha=head_sha,
             partial_summary=hde.partial_summary,
             completed_batches=hde.completed_batches,
             total_batches=hde.total_batches,
             target_mode=config.target_mode,
         )
-        updater.write_step_summary("⏳ **PR Summary Writer**: Skipped AI summary generation because the Gemini model is experiencing temporary high demand.")
+        if stale_reason == "the summary time budget":
+            updater.write_step_summary("⏳ **PR Summary Writer**: Stopped early after hitting the summary time budget; saved partial progress.")
+        else:
+            updater.write_step_summary("⏳ **PR Summary Writer**: Skipped AI summary generation because the Gemini model is experiencing temporary high demand.")
         if target_comment:
             try:
                 target_comment.create_reaction("confused")
